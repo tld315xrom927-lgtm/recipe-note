@@ -255,6 +255,7 @@
   let lastRoute = null;
   async function route() {
     const r = parseRoute();
+    if (!CloudSync.signedIn()) { releaseWakeLock(); renderLogin(); window.scrollTo(0, 0); return; }
     if (lastRoute === 'list') state.listScroll = window.scrollY;
     releaseWakeLock();
     document.body.dataset.view = r.name;
@@ -264,7 +265,7 @@
     else if (r.name === 'new') await renderEdit(null);
     else if (r.name === 'categories') renderCategories();
     else if (r.name === 'plans') renderPlans();
-    else if (r.name === 'sync') renderSync();
+    else if (r.name === 'sync') await renderSync();
     else renderCover();
     if (r.name === 'list') window.scrollTo(0, lastRoute && lastRoute !== 'list' ? state.listScroll : 0);
     else window.scrollTo(0, 0);
@@ -363,7 +364,7 @@
         <footer class="list-foot">
           <p class="sync-line" id="sync-line">${syncLineHTML()}</p>
           <div class="foot-btns">
-            <a class="link-btn" href="#/sync">${ICON.cloud}同期設定</a>
+            <a class="link-btn" href="#/sync">${ICON.cloud}アカウント</a>
             <button class="link-btn" id="export">バックアップを書き出す</button>
             <button class="link-btn" id="import">バックアップを読み込む</button>
             <input type="file" id="import-file" accept="application/json,.json" hidden>
@@ -1224,7 +1225,7 @@
   /* ---------- 写真をクラウドへ ---------- */
   // スクショから取り込んだレシピの写真・元画像は公開サイトには置かない（著作権のため）。
   // 画像ファイルがある環境（PCの start.bat での配信）で開いたときに、画像そのものをレシピに埋め込み、
-  // 合言葉で守られた Supabase に同期する → 公開サイトの iPhone・iPad・PC でも表示される
+  // Googleドライブに同期する → 公開サイトの iPhone・iPad・PC でも表示される
   const isLocalAsset = s => typeof s === 'string' && /^assets\/(recipes|sources)\//.test(s);
   async function toDataUrl(path) {
     try {
@@ -1241,7 +1242,8 @@
     } catch (e) { return null; }
   }
   async function embedLocalImages() {
-    const targets = state.recipes.filter(r => isLocalAsset(r.photo) || (r.sources || []).some(isLocalAsset));
+    await loadRecipes();
+    const targets = state.recipes.filter(r => !(RecipeDB.isDeleted && RecipeDB.isDeleted(r.id)) && (isLocalAsset(r.photo) || (r.sources || []).some(isLocalAsset)));
     if (!targets.length) return 0;
     const probe = isLocalAsset(targets[0].photo) ? targets[0].photo : targets[0].sources.find(isLocalAsset);
     if (!(await toDataUrl(probe))) return 0; // 画像ファイルがない環境（公開サイトなど）では何もしない
@@ -1263,26 +1265,32 @@
     return n;
   }
 
-  /* ---------- クラウド同期 ---------- */
+  /* ---------- クラウド同期（Googleドライブ） ---------- */
   const hm = t => { const d = new Date(t); return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
 
+  // 同期できていないときだけ一覧の上に出す（自動でつなぎ直すので、ふだんは何も出ない）
   function syncBannerHTML() {
-    if (!CloudSync.configured()) {
-      const c = CloudSync.config();
-      return `<a class="sync-banner is-off" href="#/sync">${ICON.cloud}<span><b>この端末はクラウドに接続されていません</b>ここでの変更はほかの端末に反映されません。${c.url && c.key ? '合言葉を入れるだけで接続できます。' : ''}タップして同期設定へ</span></a>`;
-    }
+    if (!CloudSync.signedIn()) return '';
     const s = CloudSync.status();
-    if (s.lastError) return `<a class="sync-banner is-error" href="#/sync">${ICON.cloud}<span><b>同期できていません</b>${esc(s.lastError)}（タップして確認）</span></a>`;
+    if (s.needLogin) return `<button type="button" class="sync-banner is-error" data-relogin>${ICON.cloud}<span><b>Googleのログインが切れています</b>タップしてもう一度ログインすると、最新のレシピを読み込みます</span></button>`;
+    if (s.lastError) return `<a class="sync-banner is-error" href="#/sync">${ICON.cloud}<span><b>同期できていません</b>${esc(s.lastError)}（自動でつなぎ直します）</span></a>`;
     return '';
   }
 
   function syncLineHTML() {
-    if (!CloudSync.configured()) return 'データはこの端末のブラウザ内に保存されています（<a href="#/sync">クラウド同期</a>はオフ）';
+    if (!CloudSync.signedIn()) return '';
     const s = CloudSync.status();
-    if (s.lastError) return `${ICON.cloud}同期できませんでした：${esc(s.lastError)}${s.pending ? `（未送信 ${s.pending}件・つながったら自動で送ります）` : ''}`;
-    if (s.pending) return `${ICON.cloud}クラウドへ送信中（未送信 ${s.pending}件）`;
-    return `${ICON.cloud}クラウドと同期しています${s.lastSync ? `（最終確認 ${hm(s.lastSync)}）` : ''}`;
+    if (s.needLogin) return `${ICON.cloud}Googleに再ログインすると同期を再開します${s.pending ? `（未送信 ${s.pending}件）` : ''}`;
+    if (s.lastError) return `${ICON.cloud}同期できませんでした：${esc(s.lastError)}${s.pending ? `（未送信 ${s.pending}件・つながったら自動で送ります）` : '（自動でつなぎ直します）'}`;
+    if (s.pending) return `${ICON.cloud}Googleドライブへ保存中（未送信 ${s.pending}件）`;
+    return `${ICON.cloud}Googleドライブに自動保存しています${s.lastSync ? `（最終確認 ${hm(s.lastSync)}）` : ''}`;
   }
+
+  // 「再ログイン」ボタン（バナー）
+  document.addEventListener('click', e => {
+    const b = e.target.closest && e.target.closest('[data-relogin]');
+    if (b) CloudSync.signIn().catch(err => toast(err.message));
+  });
 
   // ほかの端末の変更が届いたら、表示中の画面を更新する（入力中・ダイアログ表示中は待つ）
   let refreshPending = false;
@@ -1296,54 +1304,82 @@
     await loadRecipes();
     await loadCategories();
     await loadPlans();
+    if (!CloudSync.signedIn()) return;
     const name = parseRoute().name;
-    const typing = document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && app.contains(document.activeElement);
-    if (modalRoot.innerHTML || typing || name === 'edit' || name === 'new' || name === 'sync') { refreshPending = true; return; }
+    if (isBusyScreen()) { refreshPending = true; return; }
     refreshPending = false;
     const id = parseRoute().id;
     const view = { list: renderList, plans: renderPlans, categories: renderCategories, cover: renderCover, recipe: () => renderDetail(id) }[name];
     if (view) rerenderKeepScroll(view);
   }
-
-  const RT_LABEL = { on: 'リアルタイム通知：オン', connecting: 'リアルタイム通知：接続中…', error: 'リアルタイム通知：使えません（10秒ごとの確認で反映します）', off: 'リアルタイム通知：オフ' };
+  // 入力中・ダイアログ表示中・編集画面など、画面を入れ替えると困るとき
+  function isBusyScreen() {
+    const name = parseRoute().name;
+    const typing = document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && app.contains(document.activeElement);
+    return !!(modalRoot.innerHTML || typing || name === 'edit' || name === 'new' || name === 'sync');
+  }
+  // ログインの更新（Googleへ一瞬移動して戻る）をしてよいとき：入力中や料理中のレシピ表示中は避ける
+  CloudSync.setRedirectGuard(() => !isBusyScreen() && parseRoute().name !== 'recipe' && !(state.wakeLock && !state.wakeLock.released));
 
   function syncStatusHTML() {
-    if (!CloudSync.configured()) return '<p class="sync-state is-off">この端末はまだクラウドにつながっていません</p>';
+    if (!CloudSync.signedIn()) return '<p class="sync-state is-off">ログインしていません</p>';
     const s = CloudSync.status();
+    const acc = CloudSync.account() || {};
     const plansHere = Object.keys(state.plans).length;
-    return `<p class="sync-state ${s.lastError ? 'is-error' : 'is-on'}">${ICON.cloud}${s.lastError ? `同期できませんでした：${esc(s.lastError)}` : 'クラウドと同期しています'}</p>
+    const bad = s.lastError || s.needLogin;
+    return `<p class="sync-state ${bad ? 'is-error' : 'is-on'}">${ICON.cloud}${s.needLogin ? 'Googleのログインが切れています' : s.lastError ? `同期できませんでした：${esc(s.lastError)}（自動でつなぎ直します）` : 'Googleドライブと自動で同期しています'}</p>
       <dl class="sync-grid">
+        <dt>アカウント</dt><dd>${esc(acc.email || acc.name || 'Googleアカウント')}</dd>
         <dt>最終確認</dt><dd>${s.lastSync ? hm(s.lastSync) : '—'}</dd>
-        <dt>レシピ</dt><dd>クラウド ${s.cloud ? s.cloud.recipes : '—'}件 ／ この端末 ${state.recipes.length}件${s.cloud && s.cloud.recipes === state.recipes.length && !s.pending ? ' <span class="ok-mark">一致</span>' : ''}</dd>
-        <dt>献立</dt><dd>クラウド ${s.cloud ? s.cloud.plans : '—'}日分 ／ この端末 ${plansHere}日分</dd>
+        <dt>レシピ</dt><dd>ドライブ ${s.cloud ? s.cloud.recipes : '—'}件 ／ この端末 ${state.recipes.length}件${s.cloud && s.cloud.recipes === state.recipes.length && !s.pending ? ' <span class="ok-mark">一致</span>' : ''}</dd>
+        <dt>献立</dt><dd>ドライブ ${s.cloud ? s.cloud.plans : '—'}日分 ／ この端末 ${plansHere}日分</dd>
         <dt>未送信</dt><dd>${s.pending ? `${s.pending}件（つながったら自動で送ります）` : 'なし'}</dd>
       </dl>
-      <p class="sync-sub">${RT_LABEL[s.realtime] || ''}</p>`;
+      ${s.needLogin ? '<button type="button" class="btn btn-primary" data-relogin>Googleでログインし直す</button>' : ''}`;
   }
 
-  function shareLink() {
-    const c = CloudSync.config();
-    const base = `${location.origin}${location.pathname}`;
-    return `${base}#/sync?u=${encodeURIComponent(c.url)}&k=${encodeURIComponent(c.key)}`;
-  }
-
-  function loadQrLib() {
-    if (window.qrcode) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      const sc = document.createElement('script');
-      sc.src = 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js';
-      sc.onload = resolve; sc.onerror = reject;
-      document.head.appendChild(sc);
+  /* ---------- ログイン画面（表紙と同じデザイン） ---------- */
+  function renderLogin() {
+    document.body.dataset.view = 'cover';
+    const err = CloudSync.authError();
+    app.innerHTML = `
+      <section class="cover">
+        <div class="cover-photo" style="background-image:url('assets/samples/cover.jpg')"></div>
+        <div class="cover-veil"></div>
+        <div class="cover-inner">
+          <div class="cover-text">
+            <h1 class="cover-title">Recipe<br>Note</h1>
+            <p class="cover-sub">わたしのレシピノート</p>
+            <span class="cover-rule"></span>
+            <p class="cover-script">Good Food<br><span>Good Life</span></p>
+            <button type="button" class="btn btn-primary btn-lg cover-btn" id="login-btn"><b>Googleでログイン</b><span aria-hidden="true">→</span></button>
+            <p class="cover-note">${err ? `<em>${esc(err)}</em><br>` : ''}一度ログインすると、次からは開くだけで使えます。<br>レシピはあなたのGoogleドライブに保存され、<br>PC・iPhone・iPad で同じレシピが見られます。</p>
+          </div>
+          <footer class="cover-foot">
+            <span class="cover-rule"></span>
+            <p>SIMPLE RECIPES<br>FOR A HAPPIER LIFE</p>
+          </footer>
+        </div>
+      </section>`;
+    $('#login-btn').addEventListener('click', async e => {
+      const btn = e.currentTarget;
+      const label = $('b', btn);
+      btn.disabled = true;
+      label.textContent = 'Googleを開いています…';
+      try { await CloudSync.signIn(); }
+      catch (err2) {
+        toast(err2.message || 'ログインできませんでした');
+        btn.disabled = false;
+        label.textContent = 'Googleでログイン';
+      }
     });
   }
 
-  function renderSync() {
-    const c = CloudSync.config();
-    const on = CloudSync.configured();
-    const q = parseRoute().query;
-    const url = q.get('u') || c.url;
-    const key = q.get('k') || c.key;
-    const fromLink = !on && q.get('u');
+  /* ---------- アカウントと同期の画面 ---------- */
+  async function renderSync() {
+    if (!CloudSync.signedIn()) { renderLogin(); return; }
+    const askLegacy = !(await CloudSync.hasLegacy()) && !(await CloudSync.legacyImported());
+    if (parseRoute().name !== 'sync') return;
     app.innerHTML = `
       <section class="page sync-page">
         <div class="toolbar">
@@ -1351,125 +1387,55 @@
         </div>
         <header class="edit-head">
           <h1 class="page-title">Sync</h1>
-          <p class="page-sub">クラウド同期</p>
+          <p class="page-sub">アカウントと同期</p>
         </header>
 
         <div class="sync-card" id="sync-status">${syncStatusHTML()}</div>
-        <div class="sync-diag">
-          <button type="button" class="btn btn-ghost" id="sync-diag-btn">接続診断をする</button>
-          <div id="sync-diag-out"></div>
+        <p class="sync-note sync-auto">レシピ・写真・カテゴリ・献立は、あなたのGoogleドライブ（このアプリ専用の非表示の場所）に自動で保存されます。PC・iPhone・iPad で同じGoogleアカウントでログインしておけば、開くたびに最新のレシピが表示されます（同期の操作は必要ありません）。</p>
+
+        ${askLegacy ? `<details class="sync-help">
+          <summary>以前の「合言葉」方式のデータを取り込む（必要なときだけ）</summary>
+          <form class="form" id="legacy-form" novalidate>
+            <p>以前に合言葉で同期していた端末では、ログインしたときに自動で取り込まれています。どの端末にも合言葉が残っていない場合だけ、以前の合言葉を入れてください（以前のデータは消えません）。</p>
+            <div class="field">
+              <label class="label" for="legacy-secret">以前の合言葉</label>
+              <input class="input" id="legacy-secret" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+            </div>
+            <button class="btn btn-primary" type="submit" id="legacy-btn">取り込む</button>
+          </form>
+        </details>` : ''}
+
+        <div class="sync-actions">
+          <span></span>
+          <button type="button" class="link-btn danger" id="sync-off">ログアウト</button>
         </div>
-        ${on ? `<div class="sync-actions">
-          <button type="button" class="btn btn-primary" id="sync-now">今すぐ確認</button>
-          <button type="button" class="link-btn danger" id="sync-off">この端末の同期をやめる</button>
-        </div>
-
-        <section class="sync-share">
-          <h2 class="memo-title">${ICON.cloud}iPhone・iPad をつなぐ</h2>
-          <p class="sync-lead">ほかの端末でこのQRコードを読み取る（またはリンクを開く）と、URLとキーが入った状態でこの画面が開きます。あとは同じ合言葉を入れるだけです。</p>
-          <div class="sync-qr" id="sync-qr"></div>
-          <div class="sync-link-row">
-            <input class="input" id="sync-link" value="${esc(shareLink())}" readonly aria-label="接続用リンク">
-            <button type="button" class="btn btn-ghost" id="sync-copy">コピー</button>
-          </div>
-          <p class="sync-note">※ リンクには合言葉は入っていません。PCで配信している場合、iPhone・iPad は同じWi-Fiにつないでください。</p>
-          ${/^(localhost|127\.0\.0\.1)$/.test(location.hostname) ? '<p class="notice">いまPCで「localhost」のアドレスで開いているため、このリンクはiPhone・iPadでは開けません。start.bat の黒い画面に出る「iPhone / iPad : http://192.168.…」のアドレスでこの画面を開き直してから、QRコードを読み取ってください。</p>' : ''}
-        </section>` : ''}
-
-        <form class="form sync-form" id="sync-form" novalidate>
-          ${fromLink ? '<p class="notice">接続用リンクからURLとキーを入れました。ほかの端末と同じ合言葉を入力してください。</p>' : ''}
-          <p class="sync-lead">Supabase（無料プラン）を正本として、レシピ・カテゴリ・献立を iPhone・iPad・PC で同じ内容にします。<br>すべての端末で同じ「合言葉」を入力してください。</p>
-          <div class="field">
-            <label class="label" for="sync-url">Project URL</label>
-            <input class="input" id="sync-url" value="${esc(url)}" placeholder="https://xxxxxxxx.supabase.co" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url">
-          </div>
-          <div class="field">
-            <label class="label" for="sync-key">Publishable key（または anon key）</label>
-            <input class="input" id="sync-key" value="${esc(key)}" placeholder="sb_publishable_..." autocomplete="off" autocapitalize="off" spellcheck="false">
-          </div>
-          <div class="field">
-            <label class="label" for="sync-secret">合言葉 <span class="opt">8文字以上・全端末で同じもの</span></label>
-            <input class="input" id="sync-secret" type="password" placeholder="${on ? '設定済み（変更するときだけ入力）' : '最初の端末で決めた合言葉'}" autocomplete="off" autocapitalize="off" spellcheck="false">
-          </div>
-          <button class="btn btn-primary btn-lg" type="submit" id="sync-connect">${on ? '設定を更新して同期' : '接続して同期をはじめる'}</button>
-          <p class="sync-note">いま端末に入っているレシピ・カテゴリ・献立は消えずにクラウドへ移ります。ほかの端末と同じ料理が重なった場合は1つにまとめ、ほかの端末で削除したものは復活しません。</p>
-        </form>
-
-        <details class="sync-help" ${on ? '' : 'open'}>
-          <summary>Supabase の準備のしかた（最初の1回だけ）</summary>
-          <ol>
-            <li>supabase.com で無料アカウントを作り、「New project」でプロジェクトを作成（Free プラン）</li>
-            <li>左メニューの「SQL Editor」を開き、アプリのフォルダにある <code>supabase/setup.sql</code> の中身を全部貼り付けて「Run」（更新版が出たときも同じ操作でOK・データは消えません）</li>
-            <li>画面上部の「Connect」ボタン（または「Project Settings」→「Data API」）で <b>Project URL</b>、「Project Settings」→「API Keys」で <b>Publishable key</b> をコピーして、上の欄に貼り付け（余分な文字が付いていても大丈夫です）</li>
-            <li>合言葉を決めて「接続して同期をはじめる」。2台目以降は上のQRコードから開いて同じ合言葉を入力</li>
-          </ol>
-          <p>※ secret key（service_role key）は入力しないでください。</p>
-        </details>
       </section>`;
 
-    if (fromLink || (!on && url && key)) $('#sync-secret').focus();
-    // 貼り付けた文字に余計なものが付いていたら、その場で整える
-    $('#sync-url').addEventListener('change', e => { e.target.value = CloudSync.parseUrl(e.target.value); });
-    $('#sync-key').addEventListener('change', e => { e.target.value = CloudSync.parseKey(e.target.value); });
-    $('#sync-diag-btn').addEventListener('click', async e => {
-      const btn = e.currentTarget;
-      const out = $('#sync-diag-out');
-      btn.disabled = true;
-      btn.textContent = '確認しています…';
-      try {
-        const steps = await CloudSync.diagnose({ url: $('#sync-url').value, key: $('#sync-key').value });
-        const report = steps.map(x => `${x.ok ? '○' : '×'} ${x.name}：${x.detail}`).join('\n');
-        out.innerHTML = `<ul class="diag-list">${steps.map(x => `<li class="${x.ok ? 'ok' : 'ng'}"><span class="diag-mark">${x.ok ? '○' : '×'}</span><span><b>${esc(x.name)}</b>${esc(x.detail)}</span></li>`).join('')}</ul>
-          <button type="button" class="link-btn" id="diag-copy">結果をコピー（合言葉は含まれません）</button>`;
-        $('#diag-copy').addEventListener('click', async () => toast((await copyText(report)) ? 'コピーしました' : 'コピーできませんでした'));
-      } catch (err) {
-        out.textContent = err.message;
-      }
-      btn.disabled = false;
-      btn.textContent = '接続診断をする';
-    });
-    $('#sync-form').addEventListener('submit', async e => {
+    const legacy = $('#legacy-form');
+    if (legacy) legacy.addEventListener('submit', async e => {
       e.preventDefault();
-      const btn = $('#sync-connect');
-      const secret = $('#sync-secret').value || (on ? null : '');
-      if (secret === '') { toast('合言葉を入力してください'); $('#sync-secret').focus(); return; }
+      const secret = $('#legacy-secret').value;
+      if (!secret) { toast('以前の合言葉を入力してください'); return; }
+      const btn = $('#legacy-btn');
       btn.disabled = true;
-      btn.textContent = '接続しています…';
+      btn.textContent = '取り込んでいます…';
       try {
-        const result = await CloudSync.connect({ url: $('#sync-url').value, key: $('#sync-key').value, secret: secret === null ? undefined : secret });
+        const n = await CloudSync.importLegacy(secret);
         await afterSyncReload();
-        toast(result === 'created' ? '合言葉を登録して、同期をはじめました' : 'クラウドと同期しました');
-        history.replaceState(null, '', '#/sync');
+        toast(`以前のデータを取り込みました（${n}件を確認）`);
         renderSync();
       } catch (err) {
-        toast(err.message || '接続できませんでした');
+        toast(err.message || '取り込めませんでした');
         btn.disabled = false;
-        btn.textContent = on ? '設定を更新して同期' : '接続して同期をはじめる';
+        btn.textContent = '取り込む';
       }
     });
-    const now = $('#sync-now');
-    if (now) now.addEventListener('click', async () => {
-      now.disabled = true;
-      try { await CloudSync.syncNow(); await afterSyncReload(); toast('クラウドの最新と一致しています'); }
-      catch (err) { toast(err.message || '同期できませんでした'); }
-      renderSync();
+    $('#sync-off').addEventListener('click', async () => {
+      if (!(await confirmDialog('ログアウトしますか？\nGoogleドライブのレシピは消えません。もう一度Googleでログインすると元どおり表示されます。', 'ログアウト', true))) return;
+      await CloudSync.signOut();
+      toast('ログアウトしました');
+      renderLogin();
     });
-    const off = $('#sync-off');
-    if (off) off.addEventListener('click', async () => {
-      if (!(await confirmDialog('この端末の同期をやめますか？\n端末内のデータとクラウドのデータはどちらも消えません。', 'やめる', true))) return;
-      await CloudSync.disconnect();
-      toast('この端末の同期をやめました');
-      renderSync();
-    });
-    const copy = $('#sync-copy');
-    if (copy) copy.addEventListener('click', async () => toast((await copyText(shareLink())) ? 'リンクをコピーしました' : 'コピーできませんでした'));
-    const qrBox = $('#sync-qr');
-    if (qrBox) loadQrLib().then(() => {
-      const qr = window.qrcode(0, 'M');
-      qr.addData(shareLink());
-      qr.make();
-      qrBox.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
-    }).catch(() => { qrBox.hidden = true; });
   }
 
   async function afterSyncReload() {
@@ -1586,12 +1552,13 @@
   async function start() {
     try {
       await RecipeDB.ready;
-      await CloudSync.init();
+      // Googleのログインの更新で一瞬Googleへ移動するときは、ここで止める（戻ってきたら続きから表示）
+      if ((await CloudSync.init()) === 'redirect') return;
       // 端末内にデータがあれば待たずに表示し、同期は表示後に裏で行う（データが空の初回だけ待つ）
-      if (CloudSync.configured() && !(await RecipeDB.getMeta('sync-last')) && !(await RecipeDB.keys()).length) {
-        app.innerHTML = '<p class="boot">Recipe Note<small>クラウドから最新のデータを読み込んでいます…</small></p>';
+      if (CloudSync.signedIn() && !(await RecipeDB.keys()).length) {
+        app.innerHTML = '<p class="boot">Recipe Note<small>Googleドライブから最新のデータを読み込んでいます…</small></p>';
         try {
-          await Promise.race([CloudSync.syncNow(), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 10000))]);
+          await Promise.race([CloudSync.syncNow(), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 30000))]);
           // クラウドにレシピがあれば、この端末で初期サンプルを入れ直さない（重複防止）
           const cloud = CloudSync.status().cloud;
           if (cloud && cloud.recipes > 0) await RecipeDB.setMeta('seeded', true);
@@ -1600,8 +1567,10 @@
           console.warn(e);
         }
       }
-      await seedIfFirstRun();
-      await importAddedRecipes();
+      if (CloudSync.signedIn()) {   // ログイン前はサンプルを入れない（ログイン後にドライブのレシピと重ならないように）
+        await seedIfFirstRun();
+        await importAddedRecipes();
+      }
       await loadRecipes();
       await loadCategories();
       await loadPlans();
@@ -1613,6 +1582,12 @@
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     window.addEventListener('hashchange', route);
     CloudSync.onChange(onCloudChange);
+    // ログアウトしたらログイン画面へ（端末内のデータは残る）
+    CloudSync.onAuthChange(async acc => {
+      if (!acc) { renderLogin(); return; }
+      await afterSyncReload();
+      route();
+    });
     document.addEventListener('visibilitychange', async () => {
       // 画面ONは他アプリへ切り替えると解除されるため、戻ってきたら掛け直す
       const wake = $('#wake-btn');
@@ -1621,10 +1596,15 @@
       }
     });
     route();
-    // 同梱レシピの取り込みなど、起動中に出た変更を送る
-    if (CloudSync.configured()) CloudSync.syncNow().catch(e => console.warn(e));
+    // 開いたら最新を取りに行く（同梱レシピの取り込みなど、起動中に出た変更も送る）
+    // PCで配信しているときの写真の埋め込みは、ドライブとの照合が終わってから（ほかの端末で削除したレシピを復活させないように）
+    if (CloudSync.signedIn()) {
+      CloudSync.syncNow()
+        .then(() => embedLocalImages())
+        .then(n => { if (n) toast(`${n}件のレシピの写真をGoogleドライブに保存しました`); })
+        .catch(e => console.warn(e));
+    }
     if (state.offlineStart) toast('オフラインのため端末内のデータを表示しています');
-    embedLocalImages().then(n => { if (n) toast(`${n}件のレシピの写真をクラウドに保存しました`); }).catch(e => console.warn(e));
     if ('serviceWorker' in navigator && location.protocol !== 'file:' && window.isSecureContext) {
       navigator.serviceWorker.register('sw.js').catch(() => {});
     }

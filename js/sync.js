@@ -1,109 +1,193 @@
-/* クラウド同期（Supabase を正本にする）
-   ・正しいデータは常に Supabase 側。端末内（IndexedDB）は表示を速くするための写し
-   ・開くたび／戻ってくるたび／10秒ごと／リアルタイム通知のたびに、クラウドの一覧（rn_manifest）と照らし合わせ、
-     違うものだけ取り寄せて（rn_get）端末内をクラウドと同じ状態にそろえる
-   ・変更はすぐ送信（rn_push）。送れなかったものは「未送信」として残し、つながったら送り直す
-   ・送信したら Supabase Realtime で「変わったよ」と通知 → ほかの端末がすぐ取りに行く
+/* クラウド同期（Googleアカウントでログインし、Googleドライブの「アプリ専用領域」に保存する）
+   ・保存先は Googleドライブの appDataFolder（このアプリ専用の非表示フォルダ）。ドライブの画面にも出ず、本人以外は見られない
+   ・サーバーは使わない。Googleのログイン状態を使ってアクセス用の鍵（1時間有効）を受け取り、切れたら画面の操作なしで受け取り直す
+   ・レシピ・カテゴリ・献立は1件ずつファイルにする（写真も含む）。更新時刻を比べて新しいほうを採用する
+   ・削除は「削除済み」の記録（中身つき）として残す。ドライブ側にないことを理由に端末のデータを消すことはしない
+   ・開くたび／戻ってくるたび／15秒ごとに、ドライブの一覧と照らし合わせて、違うものだけ取り寄せる
+   ・変更はすぐ送信。送れなかったものは「未送信」として残し、つながったら自動で送り直す（失敗したら間隔をあけて自動で再接続）
+   ・以前の「合言葉＋Supabase」方式のデータは、この端末に合言葉が保存されていれば、ログイン時に自動で取り込む（Supabase 側は変更しない）
    ・RecipeDB の put / remove / setMeta を包むので、既存の保存処理はそのまま同期される */
 (function () {
-  const LS_KEY = 'rn-cloud';
+  const G = window.RN_GOOGLE || {};
+  const AUTH_URL = G.authUrl || 'https://accounts.google.com/o/oauth2/v2/auth';
+  const API = (G.apiBase || 'https://www.googleapis.com').replace(/\/+$/, '');
+  const USERINFO_URL = G.userinfoUrl || 'https://openidconnect.googleapis.com/v1/userinfo';
+  const SCOPE = 'https://www.googleapis.com/auth/drive.appdata openid email profile';
   const SYNCED_META = new Set(['categories']);
-  const REALTIME_SRC = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js';
+  const RETRY_STEPS = [2000, 5000, 15000, 30000, 60000];
+  const POLL_MS = 15000;
+  const LS_TOKEN = 'rn-google-token';     // { token, exp }
+  const LS_PENDING = 'rn-google-pending'; // Googleへ移る前の状態 { state, silent, back, at }
+  const LS_SILENT = 'rn-google-silent-at';
   const raw = {
-    put: RecipeDB.put, remove: RecipeDB.remove, get: RecipeDB.get, all: RecipeDB.all,
+    put: RecipeDB.put, remove: RecipeDB.remove, get: RecipeDB.get, all: RecipeDB.all, keys: RecipeDB.keys,
     getMeta: RecipeDB.getMeta, setMeta: RecipeDB.setMeta,
   };
 
-  let stamps = {};   // 'kind:id' -> 端末内の写しの更新時刻（クラウドと同じなら最新）
-  let outbox = {};   // 'kind:id' -> まだクラウドへ送れていない変更の時刻
-  let tombs = {};    // 削除されたレシピID -> 料理名（同梱レシピ・サンプルの復活防止）
+  let account = null;      // { sub, email, name } 前回ログインしたアカウント（オフラインでも覚えておく）
+  let authError = '';
+  let needLogin = false;   // Googleのログインが切れていて、もう一度ボタンを押す必要がある
+  let stamps = {};   // 'kind:id' -> 端末内の写しの更新時刻（ドライブと同じなら最新）
+  let outbox = {};   // 'kind:id' -> まだドライブへ送れていない変更の時刻
+  let tombs = {};    // 削除されたレシピID -> 料理名
+  let trash = {};    // 削除されたレシピID -> 削除前の中身（ドライブに「削除済み」として中身ごと残すため）
+  let remote = {};   // 'kind:id' -> { fileId, ts, deleted, kind, id } 直近のドライブの一覧
   let loaded = false;
   let applying = false;
-  let pushTimer = null;
-  let refreshTimer = null;
-  let pollTimer = null;
+  let pushTimer = null, refreshTimer = null, pollTimer = null, retryTimer = null;
+  let retryCount = 0;
   let busy = null;
   let again = false;
   let lastSync = 0;
   let lastError = '';
-  let cloudCount = null;   // { recipes, plans }
-  const realtime = { state: 'off', client: null, channel: null };
+  let cloudCount = null;
+  let redirectGuard = () => true;
   const listeners = [];
+  const authListeners = [];
 
-  /* ---------- 設定 ---------- */
-  // 接続設定は localStorage と IndexedDB の両方に保存する（片方が消えても残るように）
-  let idbConfig = null;
-  let draft = {};   // 接続に失敗したときも、入力したURL・キーは残しておく
-  function readConfig() {
-    let saved = {};
-    try { saved = JSON.parse(localStorage.getItem(LS_KEY)) || {}; } catch (e) { saved = {}; }
-    if (!saved.secret && idbConfig && idbConfig.secret) saved = idbConfig;
-    const def = window.RN_CLOUD_CONFIG || {};
-    return {
-      url: extractUrl(saved.url || draft.url || def.url || ''),
-      key: extractKey(saved.key || draft.key || def.anonKey || ''),
-      secret: String(saved.secret || ''),
-    };
-  }
-  function writeConfig(c) {
-    idbConfig = { ...c };
-    try { localStorage.setItem(LS_KEY, JSON.stringify(c)); } catch (e) { /* 保存できない環境 → IndexedDB 側に残る */ }
-    raw.setMeta('cloud-config', c).catch(() => {});
-  }
-  const configured = () => { const c = readConfig(); return !!(c.url && c.key && c.secret); };
+  const signedIn = () => !!account;
+  const lsGet = k => { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } };
+  const lsSet = (k, v) => { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 保存できない環境 */ } };
+  const redirectUri = () => `${location.origin}${location.pathname.replace(/index\.html$/, '')}`;
 
-  // Supabase の画面からコピーした文字に余計なもの（/rest/v1/、NEXT_PUBLIC_SUPABASE_URL= など）が付いていても取り出す
-  function extractUrl(text) {
-    const s = String(text || '').trim();
-    const m = s.match(/https:\/\/[a-z0-9-]+\.supabase\.(co|in)/i) || s.match(/https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i);
-    if (m) return m[0].toLowerCase();
-    return s.replace(/\/(rest|auth|realtime|storage)\/v1.*$/i, '').replace(/\/+$/, '');
+  class AuthNeeded extends Error {}
+
+  /* ---------- Googleログイン ---------- */
+  function tokenValid(marginMs = 60000) {
+    const t = lsGet(LS_TOKEN);
+    return !!(t && t.token && t.exp - marginMs > Date.now());
   }
-  function extractKey(text) {
-    const s = String(text || '').trim();
-    const m = s.match(/sb_publishable_[A-Za-z0-9_-]+/) || s.match(/sb_secret_[A-Za-z0-9_-]+/) || s.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
-    return m ? m[0] : s.replace(/^[A-Z_]+=/, '').replace(/^["']|["']$/g, '');
+  function goToGoogle({ silent }) {
+    const state = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    lsSet(LS_PENDING, { state, silent: !!silent, back: /access_token|error=/.test(location.hash) ? '#/list' : (location.hash || '#/list'), at: Date.now() });
+    const p = new URLSearchParams({
+      client_id: G.clientId, redirect_uri: redirectUri(), response_type: 'token', scope: SCOPE,
+      include_granted_scopes: 'true', state,
+    });
+    if (silent) p.set('prompt', 'none');
+    else if (!account) p.set('prompt', 'select_account');
+    if (account && account.email) p.set('login_hint', account.email);
+    location.assign(`${AUTH_URL}?${p}`);
   }
-  function keyProblem(key) {
-    if (!key) return 'キーを入力してください';
-    if (/^sb_secret_/.test(key)) return 'secret key は使えません。「Publishable key」（sb_publishable_ で始まるもの）を入れてください';
-    if (/^eyJ/.test(key)) {
-      try {
-        const p = JSON.parse(atob(key.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
-        if (p.role === 'service_role') return 'service_role key は使えません。「Publishable key」（または anon key）を入れてください';
-      } catch (e) { /* 判定できなければ通す */ }
-      return '';
-    }
-    if (!/^sb_publishable_/.test(key)) return 'キーの形が違います。「Publishable key」（sb_publishable_ で始まるもの）をコピーしてください';
-    return '';
+  // 鍵が切れていたら、画面の操作なしで受け取り直す（Googleにログインしたままなら一瞬で戻ってくる）
+  function silentRefresh() {
+    if (!account || !G.clientId || !navigator.onLine) return false;
+    const last = lsGet(LS_SILENT) || 0;
+    if (Date.now() - last < 60000) return false;   // 失敗が続くときに行ったり来たりしない
+    lsSet(LS_SILENT, Date.now());
+    goToGoogle({ silent: true });
+    return true;
   }
 
-  /* ---------- Supabase 呼び出し ---------- */
-  async function rpc(fn, body, cfg = readConfig()) {
-    const headers = { 'Content-Type': 'application/json', apikey: cfg.key };
-    if (/^eyJ/.test(cfg.key)) headers.Authorization = `Bearer ${cfg.key}`; // 旧形式（anon）キー
+  // Googleから戻ってきたときの処理（#access_token=... または #error=...）
+  function readRedirect() {
+    const h = location.hash.replace(/^#\/?/, '');
+    if (!/(^|&)(access_token|error)=/.test(h)) return null;
+    const q = new URLSearchParams(h);
+    const pending = lsGet(LS_PENDING) || {};
+    lsSet(LS_PENDING, null);
+    history.replaceState(null, '', `${location.pathname}${location.search}${pending.back || '#/list'}`);
+    if (!pending.state || q.get('state') !== pending.state) return { error: 'state' };
+    if (q.get('error')) return { error: q.get('error'), silent: pending.silent };
+    return { token: q.get('access_token'), expiresIn: Number(q.get('expires_in')) || 3600, silent: pending.silent };
+  }
+
+  async function fetchUser(token) {
+    const res = await fetch(USERINFO_URL, { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' });
+    if (!res.ok) throw new Error('アカウント情報を読み取れませんでした');
+    const u = await res.json();
+    return { sub: String(u.sub), email: u.email || '', name: u.name || '' };
+  }
+
+  async function setAccount(acc) {
+    const changed = (account && account.sub) !== (acc && acc.sub);
+    account = acc;
+    await raw.setMeta('google-account', acc || null);
+    if (changed) authListeners.forEach(fn => { try { fn(account); } catch (e) { console.error(e); } });
+  }
+
+  /* ---------- Googleドライブ ---------- */
+  async function api(path, opts = {}, retried) {
+    if (!tokenValid(30000)) throw new AuthNeeded('ログインの更新が必要です');
+    const { token } = lsGet(LS_TOKEN);
     let res;
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), 20000) : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 45000) : null;
     try {
-      res = await fetch(`${cfg.url}/rest/v1/rpc/${fn}`, { method: 'POST', headers, body: JSON.stringify(body), cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+      res = await fetch(`${API}${path}`, { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` }, cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
     } catch (e) {
       throw new Error('ネットワークにつながりません');
     } finally {
       if (timer) clearTimeout(timer);
     }
-    const text = await res.text();
-    let json = null;
-    try { json = text ? JSON.parse(text) : null; } catch (e) { json = text; }
-    if (!res.ok) {
-      const msg = (json && (json.message || json.hint)) || text || res.statusText;
-      if (/invalid secret/.test(msg)) throw new Error('合言葉が違います');
-      if (/secret too short/.test(msg)) throw new Error('合言葉は8文字以上にしてください');
-      if (res.status === 404 || /Could not find the function|PGRST202/.test(msg)) throw new Error('Supabaseで setup.sql（最新版）を実行してください');
-      if (res.status === 401 || /Invalid API key|No API key/i.test(msg)) throw new Error('URLまたはキーが正しくありません');
-      throw new Error(`同期できませんでした（${res.status}）`);
+    if (res.status === 401) { lsSet(LS_TOKEN, null); throw new AuthNeeded('ログインの更新が必要です'); }
+    const text403 = res.status === 403 ? await res.clone().text() : '';
+    if ((res.status === 429 || res.status >= 500 || /rateLimit|userRateLimit/i.test(text403)) && !retried) {
+      await new Promise(r => setTimeout(r, 1500 + Math.random() * 1000));
+      return api(path, opts, true);
     }
-    return json;
+    if (res.status === 403) {
+      if (/has not been used|is disabled|accessNotConfigured/i.test(text403)) throw new Error('Google Drive API が有効になっていません');
+      if (/insufficient|scope/i.test(text403)) { lsSet(LS_TOKEN, null); throw new AuthNeeded('ドライブへの保存を許可してください'); }
+      throw new Error('Googleドライブに保存できませんでした（403）');
+    }
+    if (!res.ok) throw new Error(`Googleドライブとやりとりできませんでした（${res.status}）`);
+    return res;
+  }
+
+  const fileName = (kind, id) => `${kind}__${encodeURIComponent(id)}.json`;
+  function parseName(name) {
+    const m = /^(recipe|meta|plan)__(.+)\.json$/.exec(name || '');
+    if (!m) return null;
+    try { return { kind: m[1], id: decodeURIComponent(m[2]) }; } catch (e) { return null; }
+  }
+
+  // ドライブの一覧（中身なし・軽い）
+  async function listRemote() {
+    const map = {};
+    let pageToken = '';
+    do {
+      const q = new URLSearchParams({ spaces: 'appDataFolder', pageSize: '1000', q: 'trashed = false', fields: 'nextPageToken,files(id,name,appProperties)' });
+      if (pageToken) q.set('pageToken', pageToken);
+      const json = await (await api(`/drive/v3/files?${q}`)).json();
+      for (const f of json.files || []) {
+        const k = parseName(f.name);
+        if (!k) continue;
+        const ap = f.appProperties || {};
+        const ts = Number(ap.u) || 0;
+        const key = `${k.kind}:${k.id}`;
+        // 2台で同時に新しく作ったときなどに同じ名前が2つあれば、新しいほうを使う（古いほうも消さずに残る）
+        if (!map[key] || ts > map[key].ts) map[key] = { fileId: f.id, ts, deleted: ap.d === '1', kind: k.kind, id: k.id };
+      }
+      pageToken = json.nextPageToken || '';
+    } while (pageToken);
+    return map;
+  }
+
+  async function download(r) {
+    const json = await (await api(`/drive/v3/files/${encodeURIComponent(r.fileId)}?alt=media`)).json();
+    return { kind: r.kind, id: r.id, data: json.data, deleted: !!json.deleted, updated_at: Number(json.updated_at) || r.ts };
+  }
+
+  async function upload(item, fileId) {
+    const boundary = `rn${Math.random().toString(36).slice(2)}`;
+    const meta = { appProperties: { u: String(item.updated_at), d: item.deleted ? '1' : '0' } };
+    if (!fileId) { meta.name = fileName(item.kind, item.id); meta.parents = ['appDataFolder']; meta.mimeType = 'application/json'; }
+    const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n`
+      + `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(item)}\r\n--${boundary}--`;
+    const path = fileId ? `/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=multipart&fields=id` : '/upload/drive/v3/files?uploadType=multipart&fields=id';
+    const json = await (await api(path, { method: fileId ? 'PATCH' : 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body })).json();
+    return json.id;
+  }
+
+  // いくつかずつ並行して処理する。途中で失敗しても、できた分は記録する
+  async function pool(list, n, fn) {
+    let i = 0;
+    const errors = [];
+    await Promise.all(Array.from({ length: Math.min(n, list.length) }, async () => {
+      while (i < list.length) { const x = list[i++]; try { await fn(x); } catch (e) { errors.push(e); } }
+    }));
+    if (errors.length) throw errors.find(e => e instanceof AuthNeeded) || errors[0];
   }
 
   /* ---------- 端末内の記録 ---------- */
@@ -112,17 +196,18 @@
     stamps = (await raw.getMeta('sync-stamps')) || {};
     outbox = (await raw.getMeta('sync-outbox')) || {};
     tombs = (await raw.getMeta('sync-tombs')) || {};
-    lastSync = (await raw.getMeta('sync-last')) || 0;
+    trash = (await raw.getMeta('sync-trash')) || {};
+    lastSync = (await raw.getMeta('drive-sync-last')) || 0;
     loaded = true;
   }
   const saveState = () => Promise.all([
-    raw.setMeta('sync-stamps', stamps), raw.setMeta('sync-outbox', outbox), raw.setMeta('sync-tombs', tombs),
+    raw.setMeta('sync-stamps', stamps), raw.setMeta('sync-outbox', outbox), raw.setMeta('sync-tombs', tombs), raw.setMeta('sync-trash', trash),
   ]);
 
   async function mark(kind, id, ts) {
     await load();
     const key = `${kind}:${id}`;
-    const t = ts || Math.max(Date.now(), (stamps[key] || 0) + 1);
+    const t = ts || Math.max(Date.now(), (stamps[key] || 0) + 1, ((remote[key] || {}).ts || 0) + 1);
     stamps[key] = t;
     outbox[key] = t;
     await saveState();
@@ -139,12 +224,12 @@
   }
 
   /* ---------- RecipeDB を包む ---------- */
-  // opts.imported：同梱レシピ・サンプルの取り込み。クラウドに同じもの（や削除済みの記録）があればクラウドを優先する
+  // opts.imported：同梱レシピ・サンプルの取り込み。ドライブに同じもの（や削除済みの記録）があればドライブを優先する
   RecipeDB.put = async (recipe, opts = {}) => {
     await raw.put(recipe);
     if (!applying) {
       await load();
-      if (!opts.imported) delete tombs[recipe.id];
+      if (!opts.imported) { delete tombs[recipe.id]; delete trash[recipe.id]; }
       await mark('recipe', recipe.id, opts.imported ? 1 : undefined);
     }
   };
@@ -154,6 +239,7 @@
     if (!applying) {
       await load();
       tombs[id] = (old && old.title) || '?';
+      if (old) trash[id] = old;
       await mark('recipe', id);
     }
   };
@@ -175,7 +261,8 @@
     if (kind === 'recipe') {
       const rec = await raw.get(id);
       if (rec) return { kind, id, data: rec, deleted: false, updated_at: ts };
-      return { kind, id, data: { title: tombs[id] || '' }, deleted: true, updated_at: ts };
+      // 削除済みでも中身は残しておく（間違えて消したときに取り戻せるように）
+      return { kind, id, data: trash[id] || { title: tombs[id] || '' }, deleted: true, updated_at: ts };
     }
     let data = null;
     if (kind === 'meta') { const v = await raw.getMeta(id); data = v === undefined || v === null ? null : { value: v }; }
@@ -186,32 +273,29 @@
   async function push() {
     const keys = Object.keys(outbox);
     if (!keys.length) return 0;
-    const items = [];
-    for (const k of keys) items.push(await buildItem(k, outbox[k]));
-    // 写真入りのレシピもあるので、1回の送信を約1MBまでに分ける
-    let batch = [], size = 0, sent = 0;
-    const flush = async () => {
-      if (!batch.length) return;
-      await rpc('rn_push', { p_secret: readConfig().secret, p_items: batch });
-      for (const it of batch) {
-        const key = `${it.kind}:${it.id}`;
-        if (outbox[key] === it.updated_at) delete outbox[key];
-      }
-      sent += batch.length;
-      batch = []; size = 0;
+    let sent = 0;
+    try {
+      await pool(keys, 4, async key => {
+        const ts = outbox[key];
+        const r = remote[key];
+        if (r && r.ts >= ts) {   // ドライブのほうが新しい（ほかの端末が後から変更した）→ 送らずにドライブ側を取り込む
+          if (r.ts > ts) await applyRow(await download(r));
+          else if (outbox[key] === ts) delete outbox[key];
+          return;
+        }
+        const item = await buildItem(key, ts);
+        const fileId = await upload(item, r && r.fileId);
+        remote[key] = { fileId, ts, deleted: item.deleted, kind: item.kind, id: item.id };
+        if (outbox[key] === ts) delete outbox[key];
+        sent++;
+      });
+    } finally {
       await saveState();
-    };
-    for (const it of items) {
-      const s = JSON.stringify(it).length;
-      if (batch.length && size + s > 1000000) await flush();
-      batch.push(it); size += s;
     }
-    await flush();
-    if (sent) notifyOthers();
     return sent;
   }
 
-  /* ---------- 受信（クラウドの1件を端末内へ反映） ---------- */
+  /* ---------- 受信（ドライブの1件を端末内へ反映） ---------- */
   async function applyRow(row) {
     const key = `${row.kind}:${row.id}`;
     const ts = Number(row.updated_at) || 0;
@@ -219,8 +303,11 @@
     applying = true;
     try {
       if (row.kind === 'recipe') {
-        if (row.deleted || !row.data) { await raw.remove(row.id); tombs[row.id] = (row.data && row.data.title) || '?'; }
-        else { await raw.put({ ...row.data, id: row.id }); delete tombs[row.id]; }
+        if (row.deleted || !row.data) {
+          const old = await raw.get(row.id);
+          await raw.remove(row.id);
+          tombs[row.id] = (row.data && row.data.title) || (old && old.title) || '?';
+        } else { await raw.put({ ...row.data, id: row.id }); delete tombs[row.id]; delete trash[row.id]; }
       } else if (row.kind === 'meta') {
         if (!row.deleted && row.data && SYNCED_META.has(row.id)) await raw.setMeta(row.id, row.data.value);
       } else if (row.kind === 'plan') {
@@ -234,149 +321,215 @@
     return true;
   }
 
-  /* ---------- 照合：端末内をクラウドと同じ状態にそろえる ---------- */
+  /* ---------- 照合：ドライブの最新を端末内へ ---------- */
   async function refresh() {
-    const secret = readConfig().secret;
-    const manifest = (await rpc('rn_manifest', { p_secret: secret })) || [];
-    const localRecipes = new Set(await RecipeDB.keys());
+    remote = await listRemote();
+    const localRecipes = new Set(await raw.keys());
     const localPlans = await getPlans();
-    const cloudKeys = new Set();
     const need = [];
-    for (const m of manifest) {
-      const key = `${m.kind}:${m.id}`;
-      cloudKeys.add(key);
-      const ts = Number(m.updated_at) || 0;
-      if (outbox[key] && outbox[key] > ts) continue;
-      // 端末内の状態がクラウドと食い違っていたら（ないはずのものがある／あるはずのものがない）取り寄せ直す
-      const missing = m.kind === 'recipe' ? (!m.deleted) !== localRecipes.has(m.id)
-        : m.kind === 'plan' ? (!m.deleted) !== !!localPlans[m.id] : false;
-      if ((stamps[key] || 0) !== ts || missing) need.push({ kind: m.kind, id: m.id });
+    for (const [key, r] of Object.entries(remote)) {
+      if (outbox[key] && outbox[key] > r.ts) continue;
+      const missing = r.kind === 'recipe' ? (!r.deleted) !== localRecipes.has(r.id)
+        : r.kind === 'plan' ? (!r.deleted) !== !!localPlans[r.id] : false;
+      if ((stamps[key] || 0) !== r.ts || missing) need.push(r);
     }
     let changed = 0;
-    for (let i = 0; i < need.length; i += 8) {
-      const rows = (await rpc('rn_get', { p_secret: secret, p_keys: need.slice(i, i + 8) })) || [];
-      for (const row of rows) if (await applyRow(row)) changed++;
-      await saveState(); // 途中で閉じても、取り寄せ済みの分は次回やり直さない
-    }
-    // クラウドにないもの（未送信を除く）は端末内からも消す
-    applying = true;
     try {
-      for (const id of localRecipes) {
-        const key = `recipe:${id}`;
-        if (cloudKeys.has(key) || outbox[key]) continue;
-        await raw.remove(id);
-        delete stamps[key];
-        changed++;
-      }
-      const plansNow = await getPlans();
-      let plansChanged = false;
-      for (const d of Object.keys(plansNow)) {
-        const key = `plan:${d}`;
-        if (cloudKeys.has(key) || outbox[key]) continue;
-        delete plansNow[d];
-        delete stamps[key];
-        plansChanged = true;
-      }
-      if (plansChanged) { await raw.setMeta('plans', plansNow); changed++; }
+      await pool(need, 6, async r => { if (await applyRow(await download(r))) changed++; });
     } finally {
-      applying = false;
+      await saveState();
     }
-    // クラウドにまだカテゴリ一覧がなければ、この端末のものを送る
-    if (!cloudKeys.has('meta:categories') && !outbox['meta:categories'] && Array.isArray(await raw.getMeta('categories'))) {
+    // ドライブにないものは、消さずに送り直す（ドライブ側のデータが失われていても端末から元に戻る）
+    for (const id of await raw.keys()) {
+      const key = `recipe:${id}`;
+      if (!remote[key] && !outbox[key]) outbox[key] = stamps[key] = Math.max(stamps[key] || 0, 1);
+    }
+    for (const d of Object.keys(await getPlans())) {
+      const key = `plan:${d}`;
+      if (!remote[key] && !outbox[key]) outbox[key] = stamps[key] = Math.max(stamps[key] || 0, 1);
+    }
+    if (!remote['meta:categories'] && !outbox['meta:categories'] && Array.isArray(await raw.getMeta('categories'))) {
       outbox['meta:categories'] = stamps['meta:categories'] = Date.now();
     }
     await saveState();
-    cloudCount = {
-      recipes: manifest.filter(m => m.kind === 'recipe' && !m.deleted).length,
-      plans: manifest.filter(m => m.kind === 'plan' && !m.deleted).length,
-    };
+    const vals = Object.values(remote);
+    cloudCount = { recipes: vals.filter(r => r.kind === 'recipe' && !r.deleted).length, plans: vals.filter(r => r.kind === 'plan' && !r.deleted).length };
     return changed;
   }
 
-  /* ---------- この端末を初めてクラウドにつなぐとき（既存データの移行） ---------- */
-  const norm = t => String(t || '').replace(/[\s　]/g, '');
-  async function pullAll(onRow) {
+  /* ---------- 以前の「合言葉＋Supabase」方式のデータの取り込み ---------- */
+  async function legacyConfig() {
+    const c = lsGet('rn-cloud') || {};
+    if (c.url && c.key && c.secret) return c;
+    const m = await raw.getMeta('cloud-config');
+    return m && m.url && m.key && m.secret ? m : null;
+  }
+  async function legacyPull(c) {
+    const rows = [];
     let since = 0;
     for (;;) {
-      const rows = (await rpc('rn_pull', { p_secret: readConfig().secret, p_since: since, p_limit: 200 })) || [];
-      for (const row of rows) {
-        onRow(row);
-        await applyRow(row);
-        since = Math.max(since, Number(row.rev) || 0);
-      }
-      if (rows.length < 200) break;
+      const headers = { 'Content-Type': 'application/json', apikey: c.key };
+      if (/^eyJ/.test(c.key)) headers.Authorization = `Bearer ${c.key}`;
+      let res;
+      try {
+        res = await fetch(`${c.url}/rest/v1/rpc/rn_pull`, { method: 'POST', headers, body: JSON.stringify({ p_secret: c.secret, p_since: since, p_limit: 200 }), cache: 'no-store' });
+      } catch (e) { throw new Error('以前のクラウド（Supabase）につながりません'); }
+      const text = await res.text();
+      if (!res.ok) throw new Error(/invalid secret/.test(text) ? '以前の合言葉が違います' : `以前のクラウド（Supabase）から読み取れませんでした（${res.status}）`);
+      const batch = JSON.parse(text || '[]');
+      rows.push(...batch);
+      if (batch.length < 200) break;
+      since = Math.max(since, ...batch.map(r => Number(r.rev) || 0));
     }
+    return rows;
+  }
+  // 以前のクラウドの各項目を端末内の項目と比べ、新しいほうを端末内に入れる。入れた項目の { key: 時刻 } を返す
+  async function mergeLegacyRows(rows, known) {
+    const applied = {};
+    for (const row of rows) {
+      const key = `${row.kind}:${row.id}`;
+      const ts = Number(row.updated_at) || 0;
+      let localTs = known[key] || 0;
+      if (row.kind === 'recipe' && !localTs) {
+        const r = await raw.get(row.id);
+        if (r) localTs = Number(r.updatedAt) > Number(r.createdAt) ? Number(r.updatedAt) : 1;
+      }
+      if (localTs >= ts) continue;
+      applying = true;
+      try {
+        if (row.kind === 'recipe') {
+          if (row.deleted || !row.data) {
+            const old = await raw.get(row.id);
+            await raw.remove(row.id);
+            tombs[row.id] = (row.data && row.data.title) || (old && old.title) || '?';
+            if (old) trash[row.id] = old;
+          } else { await raw.put({ ...row.data, id: row.id }); delete tombs[row.id]; delete trash[row.id]; }
+        } else if (row.kind === 'meta') {
+          if (!row.deleted && row.data && SYNCED_META.has(row.id)) await raw.setMeta(row.id, row.data.value);
+        } else if (row.kind === 'plan') {
+          await writePlan(row.id, row.deleted || !row.data ? [] : row.data.items || []);
+        }
+      } finally { applying = false; }
+      applied[key] = ts;
+    }
+    return applied;
   }
 
+  /* ---------- この端末を初めてこのアカウントにつなぐとき（端末内のデータの移行） ---------- */
+  const norm = t => String(t || '').replace(/[\s　]/g, '');
+  const sameContent = (a, b) => JSON.stringify([a.ingredients || [], a.steps || []]) === JSON.stringify([b.ingredients || [], b.steps || []]);
+
   async function join() {
-    const cfg = readConfig();
+    // 念のため、つなぐ前の端末内のデータを丸ごと控えておく（最初の1回だけ）
+    const before = await raw.all();
+    if (before.length && !(await raw.getMeta('backup-before-drive'))) {
+      await raw.setMeta('backup-before-drive', { at: Date.now(), recipes: before, categories: (await raw.getMeta('categories')) || null, plans: await getPlans() });
+    }
+    // 端末内の各項目の「新しさ」：以前の方式の未送信の変更 → 以前の同期の記録
+    const known = { ...stamps, ...outbox };
+    // 以前のクラウド（Supabase）のデータを取り込む（この端末に合言葉が保存されていれば・1回だけ）
+    const lc = await legacyConfig();
+    if (lc && !(await raw.getMeta('legacy-imported'))) {
+      try {
+        const rows = await legacyPull(lc);
+        Object.assign(known, await mergeLegacyRows(rows, known));
+        await raw.setMeta('legacy-imported', { at: Date.now(), rows: rows.length });
+      } catch (e) {
+        console.warn('legacy import', e);
+        await raw.setMeta('legacy-import-error', { at: Date.now(), message: e.message });
+      }
+    }
+
     const local = await raw.all();
     const localCats = await raw.getMeta('categories');
     const localPlans = await getPlans();
-    // つなぐ前の記録は、この端末で削除したレシピだけを残す（それ以外は下で付け直す）
-    const keepDeleted = {};
-    for (const [k, t] of Object.entries(outbox)) if (k.startsWith('recipe:') && tombs[k.slice(7)]) keepDeleted[k] = t;
-    outbox = { ...keepDeleted };
-    stamps = { ...keepDeleted };
-    // この端末で一度も編集していないもの（取り込んだだけの同梱レシピなど）はクラウド側を優先する
+    outbox = {}; stamps = {};
+    // 記録がなければ：編集していれば更新時刻、取り込んだだけなら 1（ドライブに同じものがあればドライブ優先）
     for (const r of local) {
       const key = `recipe:${r.id}`;
       const edited = Number(r.updatedAt) > Number(r.createdAt);
-      outbox[key] = stamps[key] = edited ? Number(r.updatedAt) : 1;
+      outbox[key] = stamps[key] = known[key] || (edited ? Number(r.updatedAt) : 1);
     }
-    for (const d of Object.keys(localPlans)) outbox[`plan:${d}`] = stamps[`plan:${d}`] = 1;
-    if (Array.isArray(localCats)) outbox['meta:categories'] = stamps['meta:categories'] = 1;
+    for (const id of Object.keys(tombs)) {   // この端末（や以前のクラウド）で削除したもの
+      const key = `recipe:${id}`;
+      if (!outbox[key] && known[key]) outbox[key] = stamps[key] = known[key];
+    }
+    for (const d of Object.keys(localPlans)) outbox[`plan:${d}`] = stamps[`plan:${d}`] = known[`plan:${d}`] || 1;
+    if (Array.isArray(localCats)) outbox['meta:categories'] = stamps['meta:categories'] = known['meta:categories'] || 1;
 
-    const cloudRecipes = new Map();
-    const cloudDeleted = new Map();
-    let cloudCats = null;
-    const cloudPlans = {};
-    await pullAll(row => {
-      if (row.kind === 'recipe' && !row.deleted && row.data) { cloudRecipes.set(row.id, row.data); cloudDeleted.delete(row.id); }
-      if (row.kind === 'recipe' && row.deleted) { cloudDeleted.set(row.id, row.data && row.data.title); cloudRecipes.delete(row.id); }
-      if (row.kind === 'meta' && row.id === 'categories' && row.data) cloudCats = row.data.value;
-      if (row.kind === 'plan' && !row.deleted && row.data) cloudPlans[row.id] = row.data.items || [];
+    // ドライブにすでにあるもの（ほかの端末が先にログインしていた場合）と合わせる
+    remote = await listRemote();
+    const cloud = Object.values(remote);
+    const cloudRecipes = [];
+    const deletedTitles = new Set();
+    await pool(cloud.filter(r => r.kind === 'recipe' && !local.some(l => l.id === r.id)), 6, async r => {
+      const row = await download(r);
+      if (r.deleted) { if (row.data && row.data.title) deletedTitles.add(norm(row.data.title)); } else cloudRecipes.push(row.data || {});
     });
-
-    // ・別の端末で削除済みのレシピは、この端末からも消す
-    // ・別の端末で入った初期サンプルなど、IDが違うだけの同じ料理は1つにまとめる（クラウド側を残す）
-    const cloudTitles = new Set([...cloudRecipes.values()].map(r => norm(r.title)));
-    const deletedTitles = new Set([...cloudDeleted.values()].filter(Boolean).map(norm));
+    for (const c of cloudRecipes) deletedTitles.delete(norm(c.title));
+    // IDが違うだけの同じ料理（初期サンプルなど、編集していないもの）は1つにまとめる（ドライブ側を残す）
+    // 名前が同じでも、編集した中身の違う料理は消さずに両方残す
     for (const r of local) {
-      const dropDeleted = cloudDeleted.has(r.id);
-      const dropDuplicate = !cloudRecipes.has(r.id) && (cloudTitles.has(norm(r.title)) || deletedTitles.has(norm(r.title)));
-      if (!dropDeleted && !dropDuplicate) continue;
-      if (!(await raw.get(r.id))) continue;
-      await raw.remove(r.id);
-      if (dropDeleted) tombs[r.id] = r.title || '?';
-      delete outbox[`recipe:${r.id}`];
-      if (!dropDeleted) delete stamps[`recipe:${r.id}`];
+      const key = `recipe:${r.id}`;
+      if (remote[key]) continue;   // 同じIDは、このあと新しいほうを採用する
+      const edited = outbox[key] > 1;
+      // ほかの端末で削除した初期サンプル（IDだけ違う同じ料理）も、編集していなければ復活させない
+      const deletedElsewhere = !edited && deletedTitles.has(norm(r.title));
+      if (!deletedElsewhere && !cloudRecipes.some(c => norm(c.title) === norm(r.title) && (!edited || sameContent(c, r)))) continue;
+      applying = true;
+      try { await raw.remove(r.id); } finally { applying = false; }
+      delete outbox[key]; delete stamps[key];
     }
-    // カテゴリはクラウドの並び順に、こちらにしかないものを後ろに足す
-    if (Array.isArray(cloudCats) && Array.isArray(localCats)) {
+    // カテゴリはドライブの並び順に、こちらにしかないものを後ろに足す
+    const rc = remote['meta:categories'];
+    if (rc && !rc.deleted && Array.isArray(localCats)) {
+      const row = await download(rc);
+      const cloudCats = (row.data && row.data.value) || [];
       const extra = localCats.filter(c => !cloudCats.includes(c));
-      if (extra.length) { await raw.setMeta('categories', cloudCats.concat(extra)); outbox['meta:categories'] = stamps['meta:categories'] = Date.now(); }
-      else delete outbox['meta:categories'];
+      applying = true;
+      try { await raw.setMeta('categories', cloudCats.concat(extra)); } finally { applying = false; }
+      if (extra.length) outbox['meta:categories'] = stamps['meta:categories'] = Math.max(Date.now(), rc.ts + 1);
+      else { delete outbox['meta:categories']; stamps['meta:categories'] = rc.ts; }
     }
     // 献立は同じ日付なら両方の料理を合わせる
     for (const d of Object.keys(localPlans)) {
-      if (!cloudPlans[d]) continue;
-      const have = new Set(cloudPlans[d].map(x => x.recipeId));
+      const rp = remote[`plan:${d}`];
+      if (!rp || rp.deleted) continue;
+      const row = await download(rp);
+      const cloudItems = (row.data && row.data.items) || [];
+      const have = new Set(cloudItems.map(x => x.recipeId));
       const extra = (localPlans[d].items || []).filter(x => !have.has(x.recipeId));
-      if (extra.length) { await writePlan(d, cloudPlans[d].concat(extra)); outbox[`plan:${d}`] = stamps[`plan:${d}`] = Date.now(); }
-      else delete outbox[`plan:${d}`];
+      await writePlan(d, cloudItems.concat(extra));
+      if (extra.length) outbox[`plan:${d}`] = stamps[`plan:${d}`] = Math.max(Date.now(), rp.ts + 1);
+      else { delete outbox[`plan:${d}`]; stamps[`plan:${d}`] = rp.ts; }
     }
     await saveState();
-    await push();
-    await raw.setMeta('sync-joined', cfg.url);
+    await push();          // 端末のほうが新しいものを送り、ドライブのほうが新しいものは取り込む
+    await refresh();       // ドライブにしかないものを取り込む
+    if (Object.keys(outbox).length) await push();
+    await raw.setMeta('sync-joined', `google:${account.sub}`);
+  }
+
+  // この端末に、別のアカウントで使っていたデータが入っているとき
+  async function switchAccount() {
+    if (Object.keys(outbox).length) throw new Error('前のアカウントの未送信の変更があります。前のアカウントでログインし直して送信してから切り替えてください');
+    applying = true;
+    try {
+      for (const id of await raw.keys()) await raw.remove(id);
+      await raw.setMeta('plans', {});
+    } finally { applying = false; }
+    stamps = {}; tombs = {}; trash = {}; remote = {};
+    await saveState();
+    await raw.setMeta('sync-joined', null);
+    await raw.setMeta('legacy-imported', { at: Date.now(), skipped: 'account switch' });
+    await raw.setMeta('seeded', true);
   }
 
   /* ---------- 同期の実行 ---------- */
   function emit(info) { listeners.forEach(fn => { try { fn(info); } catch (e) { console.error(e); } }); }
 
-  // 送信 → 照合。実行中にもう一度呼ばれたら、終わったあとにもう1回だけ実行する
   async function syncNow() {
-    if (!configured()) return { changed: 0 };
+    if (!signedIn() || !G.clientId) return { changed: 0 };
     if (busy) { again = true; return busy; }
     busy = (async () => {
       await load();
@@ -384,16 +537,31 @@
       try {
         do {
           again = false;
-          if ((await raw.getMeta('sync-joined')) !== readConfig().url) { await join(); changed++; }
-          await push();
+          const joined = await raw.getMeta('sync-joined');
+          if (joined !== `google:${account.sub}`) {
+            if (typeof joined === 'string' && joined.startsWith('google:')) await switchAccount();
+            await join();
+            changed++;
+          }
+          if (Object.keys(outbox).length) { remote = await listRemote(); await push(); }
           changed += await refresh();
           if (Object.keys(outbox).length) await push();
         } while (again);
         lastSync = Date.now();
         lastError = '';
-        await raw.setMeta('sync-last', lastSync);
+        needLogin = false;
+        retryCount = 0;
+        clearTimeout(retryTimer);
+        await raw.setMeta('drive-sync-last', lastSync);
       } catch (e) {
-        lastError = e.message || String(e);
+        if (e instanceof AuthNeeded) {
+          lastError = '';
+          // 画面を切り替えても大丈夫なときは、そのままGoogleで鍵を受け取り直す。だめなら次に開いたとき（または「再ログイン」を押したとき）
+          if (!(redirectGuard() && silentRefresh())) needLogin = true;
+        } else {
+          lastError = e.message || String(e);
+          scheduleRetry();
+        }
         throw e;
       } finally {
         emit({ changed, error: lastError });
@@ -403,171 +571,107 @@
     try { return await busy; } finally { busy = null; }
   }
 
+  function scheduleRetry() {
+    clearTimeout(retryTimer);
+    if (!signedIn()) return;
+    const ms = RETRY_STEPS[Math.min(retryCount, RETRY_STEPS.length - 1)];
+    retryCount++;
+    retryTimer = setTimeout(() => { syncNow().catch(() => {}); }, ms);
+  }
   function schedulePush() {
-    if (!configured()) { emit({ changed: 0 }); return; }
+    if (!signedIn()) { emit({ changed: 0 }); return; }
     clearTimeout(pushTimer);
-    pushTimer = setTimeout(() => { syncNow().catch(() => {}); }, 150);
+    pushTimer = setTimeout(() => { syncNow().catch(() => {}); }, 300);
   }
   function scheduleRefresh(ms) {
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => { syncNow().catch(() => {}); }, ms);
   }
-
   function startPolling() {
     clearInterval(pollTimer);
-    if (!configured()) return;
-    pollTimer = setInterval(() => {
-      if (document.visibilityState === 'visible') syncNow().catch(() => {});
-    }, 10000);
+    if (!signedIn()) return;
+    pollTimer = setInterval(() => { if (document.visibilityState === 'visible') syncNow().catch(() => {}); }, POLL_MS);
   }
+  // 開き直したとき・ほかのアプリから戻ってきたとき・ネットが戻ったときは、すぐ最新を取りに行く
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && configured()) syncNow().catch(() => {});
+    if (document.visibilityState !== 'visible' || !signedIn()) return;
+    if (!tokenValid(5 * 60000) && redirectGuard() && silentRefresh()) return;
+    syncNow().catch(() => {});
   });
-  window.addEventListener('focus', () => { if (configured()) scheduleRefresh(100); });
-  window.addEventListener('online', () => { if (configured()) syncNow().catch(() => {}); });
+  window.addEventListener('focus', () => { if (signedIn()) scheduleRefresh(100); });
+  window.addEventListener('pageshow', e => { if (e.persisted && signedIn()) scheduleRefresh(100); });
+  window.addEventListener('online', () => { if (signedIn()) { retryCount = 0; syncNow().catch(() => {}); } });
 
-  /* ---------- リアルタイム通知（Supabase Realtime の Broadcast） ---------- */
-  // 合言葉から作った名前のチャンネルに「変わった」とだけ送る（データ自体は流さない）
-  function channelName() {
-    const c = readConfig();
-    let h = 2166136261;
-    for (const ch of `${c.url}|${c.secret}`) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619) >>> 0; }
-    return `recipe-note-${h.toString(36)}`;
-  }
-  function loadRealtimeLib() {
-    if (window.supabase && window.supabase.createClient) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      const s = document.createElement('script');
-      s.src = REALTIME_SRC;
-      s.async = true;
-      s.onload = () => resolve();
-      s.onerror = () => reject(new Error('realtime library'));
-      document.head.appendChild(s);
-    });
-  }
-  async function startRealtime() {
-    stopRealtime();
-    if (!configured()) return;
-    realtime.state = 'connecting';
-    try {
-      await loadRealtimeLib();
-      const c = readConfig();
-      realtime.client = window.supabase.createClient(c.url, c.key, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
-      realtime.channel = realtime.client.channel(channelName(), { config: { broadcast: { self: false } } });
-      realtime.channel.on('broadcast', { event: 'changed' }, () => scheduleRefresh(200));
-      realtime.channel.subscribe(status => {
-        realtime.state = status === 'SUBSCRIBED' ? 'on' : status === 'CLOSED' ? 'off' : 'error';
-        if (status === 'SUBSCRIBED') scheduleRefresh(100);
-        emit({ changed: 0 });
-      });
-    } catch (e) {
-      realtime.state = 'error';
-      emit({ changed: 0 });
-    }
-  }
-  function stopRealtime() {
-    try { if (realtime.client && realtime.channel) realtime.client.removeChannel(realtime.channel); } catch (e) { /* 無視 */ }
-    realtime.client = null; realtime.channel = null; realtime.state = 'off';
-  }
-  function notifyOthers() {
-    if (realtime.channel && realtime.state === 'on') {
-      try { realtime.channel.send({ type: 'broadcast', event: 'changed', payload: { at: Date.now() } }); } catch (e) { /* 定期確認で拾う */ }
-    }
-  }
-
-  /* ---------- 接続・切断 ---------- */
-  async function connect(cfg) {
-    // 合言葉を空欄のまま「更新」したときは、保存済みの合言葉を使う
-    const c = { url: extractUrl(cfg.url), key: extractKey(cfg.key), secret: String(cfg.secret === undefined ? readConfig().secret : cfg.secret) };
-    draft = { url: c.url, key: c.key };
-    raw.setMeta('cloud-draft', draft).catch(() => {});
-    if (!/^https:\/\/[a-z0-9-]+\.supabase\.(co|in)$/.test(c.url) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(c.url)) {
-      throw new Error('Project URL は「https://（英数字）.supabase.co」の形です。Supabase の画面からコピーし直してください');
-    }
-    const kp = keyProblem(c.key);
-    if (kp) throw new Error(kp);
-    if (c.secret.length < 8) throw new Error('合言葉は8文字以上にしてください');
-    const result = await rpc('rn_setup', { p_secret: c.secret }, c);
-    await rpc('rn_manifest', { p_secret: c.secret }, c); // 最新の setup.sql が実行済みか確認
-    writeConfig(c);
-    shareToServer(c);
-    await syncNow();
-    startPolling();
-    startRealtime();
-    return result; // 'created'（合言葉を新しく登録）／'ok'
-  }
-
-  // PC（start.bat）で配信しているときは、URLとキーを js/cloud-config.js に保存してもらう
-  // → iPhone・iPad では URL・キーが最初から入り、合言葉だけで接続できる（合言葉は送らない）
-  function shareToServer(c) {
-    fetch('__cloud-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: c.url, key: c.key }) }).catch(() => {});
-  }
-
-  /* ---------- 接続診断（どこで止まっているかを1つずつ確かめる） ---------- */
-  async function diagnose(form = {}) {
-    // 画面の入力欄に入っている値（まだ接続していなくても）で確かめる
-    const saved = readConfig();
-    const c = { url: form.url !== undefined ? extractUrl(form.url) : saved.url, key: form.key !== undefined ? extractKey(form.key) : saved.key, secret: saved.secret };
-    const steps = [];
-    const add = (name, ok, detail) => steps.push({ name, ok, detail });
-    add('この画面のアドレス', true, location.origin);
-    const urlOk = /^https:\/\/[a-z0-9-]+\.supabase\.(co|in)$/.test(c.url) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(c.url);
-    add('Project URL', urlOk, c.url || '未入力');
-    const kp = keyProblem(c.key);
-    add('Publishable key', !kp, kp || `${c.key.slice(0, 18)}…`);
-    add('合言葉', c.secret.length >= 8, c.secret ? `この端末に保存済み（${c.secret.length}文字）` : 'この端末には未保存（接続が完了していません）');
-    if (urlOk && !kp) {
+  /* ---------- 起動 ---------- */
+  // 戻り値：'redirect'（Googleへ移動中なので何もしない）／'ok'
+  async function init() {
+    await load();
+    account = (await raw.getMeta('google-account')) || null;
+    if (!G.clientId) { authError = 'Googleログインの設定（クライアントID）がまだありません'; return 'ok'; }
+    const back = readRedirect();
+    if (back && back.token) {
+      lsSet(LS_TOKEN, { token: back.token, exp: Date.now() + back.expiresIn * 1000 });
+      lsSet(LS_SILENT, null);
       try {
-        await rpc('rn_manifest', { p_secret: '__connection_check__' }, c);
-        add('Supabase の関数（setup.sql）', false, '想定外の応答です');
+        const u = await fetchUser(back.token);
+        if (!account || account.sub !== u.sub || account.email !== u.email) await setAccount(u);
+        authError = '';
       } catch (e) {
-        if (e.message === '合言葉が違います') add('Supabase への接続・setup.sql', true, 'つながりました（関数も見つかりました）');
-        else add('Supabase への接続', false, e.message);
+        if (!account) { authError = e.message; lsSet(LS_TOKEN, null); }
       }
+    } else if (back && back.error) {
+      if (back.silent) needLogin = true;   // Googleのログインが切れている → 「再ログイン」を押してもらう（端末内のデータは表示する）
+      else if (back.error !== 'access_denied') authError = `ログインできませんでした（${back.error}）`;
+    } else if (account && !tokenValid(5 * 60000) && silentRefresh()) {
+      return 'redirect';
     }
-    if (configured()) {
-      try {
-        const man = (await rpc('rn_manifest', { p_secret: c.secret })) || [];
-        add('合言葉の確認', true, 'クラウドと一致しました');
-        add('クラウドのデータ', true, `レシピ ${man.filter(m => m.kind === 'recipe' && !m.deleted).length}件・献立 ${man.filter(m => m.kind === 'plan' && !m.deleted).length}日分`);
-      } catch (e) {
-        add('合言葉の確認', false, e.message);
-      }
-    }
-    add('この端末のデータ', true, `レシピ ${(await raw.all()).length}件・献立 ${Object.keys(await getPlans()).length}日分`);
-    add('最後に同期できた時刻', !!lastSync && !lastError, lastSync ? new Date(lastSync).toLocaleString('ja-JP') : 'まだ一度も同期していません');
-    if (lastError) add('直近のエラー', false, lastError);
-    add('未送信の変更', !Object.keys(outbox).length || !configured(), `${Object.keys(outbox).length}件`);
-    add('リアルタイム通知', realtime.state === 'on', { on: 'オン', connecting: '接続中', error: '使えません（10秒ごとの確認で反映）', off: 'オフ' }[realtime.state] || realtime.state);
-    return steps;
+    if (signedIn()) startPolling();
+    return 'ok';
   }
 
-  async function disconnect() {
+  async function signIn() {
+    if (!G.clientId) throw new Error('Googleログインの設定（クライアントID）がまだありません');
+    lsSet(LS_SILENT, null);
+    goToGoogle({ silent: false });
+  }
+
+  async function signOut() {
     clearInterval(pollTimer);
-    stopRealtime();
-    const c = readConfig();
-    writeConfig({ url: c.url, key: c.key, secret: '' });
-    await raw.setMeta('sync-joined', null);
+    clearTimeout(retryTimer);
+    if (Object.keys(outbox).length) { try { await syncNow(); } catch (e) { /* 次にログインしたとき送る */ } }
+    lsSet(LS_TOKEN, null);
+    authError = '';
+    needLogin = false;
+    await setAccount(null);   // 端末内のレシピの写しと未送信の変更は残す（同じアカウントで再ログインすれば続きから送る）
   }
 
   window.CloudSync = {
-    configured,
-    config: () => { const c = readConfig(); return { url: c.url, key: c.key, hasSecret: !!c.secret }; },
-    status: () => ({ lastSync, lastError, pending: Object.keys(outbox).length, cloud: cloudCount, realtime: realtime.state }),
-    init: async () => {
+    signedIn,
+    configured: signedIn,
+    account: () => account,
+    authError: () => authError,
+    needLogin: () => needLogin,
+    status: () => ({ lastSync, lastError, pending: Object.keys(outbox).length, cloud: cloudCount, needLogin }),
+    hasLegacy: async () => !!(await legacyConfig()),
+    legacyImported: async () => !!(await raw.getMeta('legacy-imported')),
+    // 合言葉が端末に残っていないときに、画面から以前の合言葉を入れて取り込む
+    importLegacy: async secret => {
+      const c = window.RN_CLOUD_CONFIG || {};
+      const rows = await legacyPull({ url: c.url, key: c.anonKey, secret: String(secret || '') });
       await load();
-      idbConfig = (await raw.getMeta('cloud-config')) || null;
-      draft = (await raw.getMeta('cloud-draft')) || {};
-      // localStorage だけ消えていたら IndexedDB 側から戻す
-      if (idbConfig && idbConfig.secret) { try { if (!localStorage.getItem(LS_KEY)) localStorage.setItem(LS_KEY, JSON.stringify(idbConfig)); } catch (e) { /* 無視 */ } }
-      if (configured()) { startPolling(); startRealtime(); }
+      const applied = await mergeLegacyRows(rows, { ...stamps, ...outbox });
+      for (const [k, ts] of Object.entries(applied)) outbox[k] = stamps[k] = ts;
+      await saveState();
+      await raw.setMeta('legacy-imported', { at: Date.now(), rows: rows.length, manual: true });
+      await syncNow();
+      return rows.length;
     },
-    diagnose,
-    parseUrl: extractUrl,
-    parseKey: extractKey,
+    setRedirectGuard: fn => { redirectGuard = fn; },
+    init,
+    signIn,
+    signOut,
     syncNow,
-    connect,
-    disconnect,
     onChange: fn => listeners.push(fn),
+    onAuthChange: fn => authListeners.push(fn),
   };
 })();

@@ -1,9 +1,10 @@
-/* クラウド同期（Supabase）の接続先
-   ここに Project URL と Publishable key（または anon key）を書いておくと、
-   どの端末でも「合言葉」を入れるだけで同期を始められます。
-   空欄のままでも、アプリの「同期設定」画面から入力できます。
-   ※ Publishable key は公開しても大丈夫なキーです（データは合言葉で守られます）。
-     secret key / service_role key は絶対にここに書かないでください。 */
+/* Googleログイン（Googleドライブに保存）の設定
+   clientId：Google Cloud で作った「OAuth クライアントID（ウェブアプリケーション）」。公開して大丈夫な値です（秘密の値ではありません）。 */
+window.RN_GOOGLE = {
+  clientId: '477708633134-7eo7sa13pf16pkubjp280t94me9tf4oq.apps.googleusercontent.com',
+};
+
+/* 以前の「合言葉」方式（Supabase）の接続先。以前のデータを取り込むためだけに残しています（ふだんは使いません）。 */
 window.RN_CLOUD_CONFIG = {
   url: 'https://ykmsbifbxjqmidbkvirf.supabase.co',
   anonKey: 'sb_publishable_NMybsAz9gJZ0hTLq8C0qVA_G15lPoYB',

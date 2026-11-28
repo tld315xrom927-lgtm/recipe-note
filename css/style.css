@@ -157,6 +157,10 @@ h1, h2, h3, p { margin: 0; }
 .cover-btn span { transition: transform .2s; }
 .cover-btn:hover span { transform: translateX(4px); }
 .cover-count { margin-top: 12px; font-family: var(--en); font-style: italic; font-size: 17px; color: var(--ink-2); animation: fadeUp 1s .6s ease-out both; }
+.cover-note { margin-top: 16px; font-size: 12.5px; line-height: 1.9; color: var(--ink); text-shadow: 0 0 6px rgba(255, 255, 255, .95), 0 0 14px rgba(255, 255, 255, .9); animation: fadeUp 1s .6s ease-out both; }
+.cover-note em { font-style: normal; color: var(--danger); }
+.cover-btn b { font-weight: inherit; }
+.sync-auto { margin-top: 14px; }
 .cover-foot p { font-family: var(--en); font-size: 13px; letter-spacing: .24em; line-height: 1.9; color: #5a4638; text-shadow: 0 0 12px rgba(255, 255, 255, .7); }
 .cover-foot .cover-rule { margin: 0 0 14px; background: rgba(90, 70, 56, .45); }
 
@@ -726,6 +730,8 @@ h1, h2, h3, p { margin: 0; }
 .sync-banner b { display: block; font-size: 14px; letter-spacing: .04em; }
 .sync-banner.is-off { background: var(--beige); color: var(--ink-2); }
 .sync-banner.is-error { background: #f6e9e2; color: #8a5a4c; }
+button.sync-banner { width: 100%; border: 0; font: inherit; text-align: left; cursor: pointer; }
+.sync-card [data-relogin] { margin-top: 12px; }
 .sync-diag { margin-top: 14px; }
 .diag-list { list-style: none; margin: 12px 0 6px; padding: 12px 14px; background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow); display: grid; gap: 8px; font-size: 13px; line-height: 1.6; }
 .diag-list li { display: flex; gap: 10px; }

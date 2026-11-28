@@ -1,5 +1,5 @@
 /* オフラインでも開けるようにアプリ本体をキャッシュ（HTTPS / localhost のときのみ有効） */
-const CACHE = 'recipe-note-v12';
+const CACHE = 'recipe-note-v13';
 const ASSETS = [
   './', './index.html', './css/style.css',
   './js/db.js', './js/cloud-config.js', './js/sync.js', './js/parser.js', './js/samples.js', './js/app.js',
@@ -21,7 +21,8 @@ self.addEventListener('activate', e => {
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
   const url = e.request.url;
-  if (new URL(url).hostname.endsWith('.supabase.co')) return;
+  const host = new URL(url).hostname;
+  if (host.endsWith('.supabase.co') || host.endsWith('googleapis.com') || host.endsWith('google.com')) return;
   const cacheable = url.startsWith(self.location.origin) || url.includes('fonts.g');
   if (!cacheable) return;
   const update = fetch(e.request).then(res => {
